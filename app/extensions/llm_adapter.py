@@ -236,6 +236,11 @@ def _extract_challenge_type(text: str) -> str | None:
     stripped = text.strip().strip('"').strip("'")
     if stripped in KNOWN_CHALLENGE_TYPES:
         return stripped
+    # 模型有时返回 JSON 片段（如 {"type": "image_label_single_select"}），
+    # 做包含匹配兜底，按长度降序避免歧义前缀抢先命中。
+    for candidate in sorted(KNOWN_CHALLENGE_TYPES, key=len, reverse=True):
+        if candidate in stripped:
+            return candidate
     return None
 
 
@@ -945,6 +950,8 @@ def _coerce_payload_for_schema(payload: dict[str, Any], schema: Any, text: str) 
             payload.get(challenge_type_field)
             or payload.get("challenge_type")
             or payload.get("request_type")
+            or payload.get("task_type")
+            or payload.get("type")
             or _extract_challenge_type(text)
             or _extract_challenge_type(str(payload.get("answer") or ""))
         )
@@ -960,6 +967,39 @@ def _coerce_payload_for_schema(payload: dict[str, Any], schema: Any, text: str) 
             return normalized
 
     return payload
+
+
+def _fill_schema_defaults(payload: dict[str, Any], schema: Any) -> dict[str, Any]:
+    """Fill missing required schema fields with type-appropriate empty defaults.
+
+    GLM occasionally omits required fields (e.g. challenge_prompt), which previously
+    produced a pydantic ValidationError and burned the whole retry budget.
+    """
+    if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
+        return payload
+
+    filled = dict(payload)
+    changed = False
+    for name, field in getattr(schema, "model_fields", {}).items():
+        if name in filled:
+            continue
+        is_required = getattr(field, "is_required", None)
+        if callable(is_required) and not is_required():
+            continue
+        annotation = getattr(field, "annotation", None)
+        origin = getattr(annotation, "__origin__", None) or annotation
+        origin_name = getattr(origin, "__name__", "")
+        if origin is str or origin_name == "str":
+            filled[name] = ""
+        elif origin in (list, tuple, set) or origin_name in {"list", "tuple", "set"}:
+            filled[name] = []
+        elif origin is dict or origin_name == "dict":
+            filled[name] = {}
+        else:
+            continue
+        changed = True
+
+    return filled if changed else payload
 
 
 def _normalize_glm_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1195,7 +1235,17 @@ class _GLMAsyncModels:
                     return None
 
         if isinstance(schema, type) and issubclass(schema, BaseModel):
-            return schema(**payload)
+            try:
+                return schema(**payload)
+            except Exception as err:
+                filled = _fill_schema_defaults(payload, schema)
+                if filled is payload:
+                    raise
+                logger.warning(
+                    "GLM schema validation failed; filled missing fields with defaults | err={}",
+                    err,
+                )
+                return schema(**filled)
 
         return payload
 
@@ -1231,11 +1281,9 @@ class _GLMAsyncModels:
             "GLM request failed | status={} | code={} | body={}", response.status_code, code, body
         )
 
-    async def generate_content(self, model: str, contents: Any, **kwargs) -> _PatchedResponse:
-        config = kwargs.pop("config", None)
-        if config is None:
-            raise ValueError("config is required for GLM compatibility mode")
-
+    async def _generate_with_glm(
+        self, *, model: str, contents: Any, config: Any, kwargs: dict[str, Any]
+    ) -> _PatchedResponse:
         endpoint = self._settings.GLM_BASE_URL.rstrip("/")
         if not endpoint.endswith("/chat/completions"):
             endpoint = f"{endpoint}/chat/completions"
@@ -1266,6 +1314,60 @@ class _GLMAsyncModels:
         parsed = self._parse_response(text, config)
         return _PatchedResponse(text=text, parsed=parsed, raw=data)
 
+    async def _generate_with_gemini_fallback(self, *, contents: Any, config: Any) -> Any:
+        """Route the request to the native Gemini client when GLM keeps failing.
+
+        Uses the original google.genai Client class captured before the GLM patch
+        replaced it, so no GLM compatibility shims are applied on this path.
+        """
+        if _NATIVE_GENAI_CLIENT_CLASS is None:
+            raise RuntimeError("Native Gemini client class is unavailable")
+
+        kwargs: dict[str, Any] = {
+            "api_key": self._settings.LLM_FALLBACK_GEMINI_API_KEY.get_secret_value()
+        }
+        base_url = (self._settings.LLM_FALLBACK_GEMINI_BASE_URL or "").rstrip("/")
+        if base_url:
+            if base_url.endswith("/v1"):
+                base_url = base_url[:-3]
+            if not base_url.endswith("/gemini"):
+                base_url = f"{base_url}/gemini"
+            from google.genai import types
+
+            kwargs["http_options"] = types.HttpOptions(base_url=base_url)
+
+        fallback_model = self._settings.LLM_FALLBACK_GEMINI_MODEL or self._settings.GEMINI_MODEL
+        logger.warning(
+            "GLM request failed; falling back to native Gemini | model={}", fallback_model
+        )
+        client = _NATIVE_GENAI_CLIENT_CLASS(**kwargs)
+        return await client.aio.models.generate_content(
+            model=fallback_model, contents=contents, config=config
+        )
+
+    async def generate_content(self, model: str, contents: Any, **kwargs) -> _PatchedResponse:
+        config = kwargs.pop("config", None)
+        if config is None:
+            raise ValueError("config is required for GLM compatibility mode")
+
+        try:
+            return await self._generate_with_glm(
+                model=model, contents=contents, config=config, kwargs=kwargs
+            )
+        except Exception as err:
+            fallback_key = getattr(self._settings, "LLM_FALLBACK_GEMINI_API_KEY", None)
+            if fallback_key and fallback_key.get_secret_value():
+                try:
+                    return await self._generate_with_gemini_fallback(
+                        contents=contents, config=config
+                    )
+                except Exception as fallback_err:
+                    logger.warning(
+                        "Gemini fallback also failed | err={!r}; re-raising original GLM error",
+                        fallback_err,
+                    )
+            raise err
+
 
 class _GLMAsyncNamespace:
     def __init__(self, settings: Any, storage: dict[str, dict[str, Any]]):
@@ -1279,6 +1381,10 @@ class GLMCompatibleGenAIClient:
 
         self._storage: dict[str, dict[str, Any]] = {}
         self.aio = _GLMAsyncNamespace(settings, self._storage)
+
+
+# 保存被 GLM 兼容补丁替换前的原生 google.genai.Client，用于 Gemini 降级链路。
+_NATIVE_GENAI_CLIENT_CLASS: Any = None
 
 
 def _limit_glm_provider_attempts(max_attempts: int = 2) -> bool:
@@ -1356,12 +1462,16 @@ def apply_gemini_patch(settings: Any):
 
 
 def apply_glm_patch(settings: Any):
+    global _NATIVE_GENAI_CLIENT_CLASS
+
     if not settings.GLM_API_KEY:
         return
 
     try:
         from google import genai
 
+        if _NATIVE_GENAI_CLIENT_CLASS is None and genai.Client is not GLMCompatibleGenAIClient:
+            _NATIVE_GENAI_CLIENT_CLASS = genai.Client
         genai.Client = GLMCompatibleGenAIClient
         if not _limit_glm_provider_attempts():
             logger.warning("GLM provider retry budget could not be configured")

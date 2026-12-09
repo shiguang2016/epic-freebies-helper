@@ -60,7 +60,20 @@ class EpicSettings(AgentConfig):
     )
 
     GLM_MODEL: str = Field(default="glm-4.6v", description="GLM vision-capable default model")
-    GLM_REQUEST_TIMEOUT_SECONDS: float = Field(default=50.0, gt=5.0, le=120.0)
+    # 视觉解题在开启思考模式下耗时较长（思考链可达数千 tokens），默认 120s 防止 ReadTimeout。
+    GLM_REQUEST_TIMEOUT_SECONDS: float = Field(default=120.0, gt=5.0, le=300.0)
+
+    # 可选：GLM 调用失败时降级到原生 Gemini 接口。仅在显式配置该密钥时启用，
+    # 避免误用桥接出来的 GEMINI_API_KEY（GLM-only 环境下它等于 GLM_API_KEY）。
+    LLM_FALLBACK_GEMINI_API_KEY: SecretStr | None = Field(
+        default=None, description="Optional native Gemini API key used as GLM fallback"
+    )
+    LLM_FALLBACK_GEMINI_BASE_URL: str = Field(
+        default="", description="Optional Gemini base URL for the fallback client"
+    )
+    LLM_FALLBACK_GEMINI_MODEL: str = Field(
+        default="", description="Optional Gemini model override for the fallback client"
+    )
 
     BROWSER_BACKEND: str = Field(
         default="auto", description="Supported values: auto, camoufox, playwright"

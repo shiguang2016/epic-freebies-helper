@@ -172,6 +172,68 @@ def _point_inside_bounds(
     return x_min <= x <= x_max and y_min <= y <= y_max
 
 
+def _clamp_point_to_bounds(
+    point: tuple[float, float],
+    bounds: tuple[float, float, float, float],
+    *,
+    inset: float = 8.0,
+) -> tuple[float, float]:
+    x_min, y_min, x_max, y_max = bounds
+    inset = min(inset, (x_max - x_min) / 4.0, (y_max - y_min) / 4.0)
+    x = min(max(point[0], x_min + inset), x_max - inset)
+    y = min(max(point[1], y_min + inset), y_max - inset)
+    return x, y
+
+
+def _clamp_point_answers(
+    points: list[Any],
+    *,
+    challenge_bbox: dict[str, float] | None,
+    clickable_bounds: tuple[float, float, float, float] | None,
+) -> list[Any]:
+    """Clamp out-of-bounds click points back into the challenge area.
+
+    GLM occasionally answers in a shifted coordinate frame (e.g. page pixels instead
+    of challenge bounds). Previously the whole answer was rejected, which wasted an
+    entire challenge round; clamping salvages the attempt and keeps the click safe.
+    """
+    if challenge_bbox is None:
+        return points
+
+    challenge_bounds = (
+        float(challenge_bbox["x"]),
+        float(challenge_bbox["y"]),
+        float(challenge_bbox["x"]) + float(challenge_bbox["width"]),
+        float(challenge_bbox["y"]) + float(challenge_bbox["height"]),
+    )
+    effective_bounds = challenge_bounds
+    if clickable_bounds is not None:
+        effective_bounds = (
+            max(challenge_bounds[0], clickable_bounds[0]),
+            max(challenge_bounds[1], clickable_bounds[1]),
+            min(challenge_bounds[2], clickable_bounds[2]),
+            min(challenge_bounds[3], clickable_bounds[3]),
+        )
+
+    clamped: list[Any] = []
+    for point in points:
+        coordinates = float(point.x), float(point.y)
+        if _point_inside_bounds(coordinates, effective_bounds):
+            clamped.append(point)
+            continue
+        fixed = _clamp_point_to_bounds(coordinates, effective_bounds)
+        logger.warning(
+            "Clamped out-of-bounds hCaptcha point | from={} to={} bounds={}",
+            coordinates,
+            fixed,
+            effective_bounds,
+        )
+        point.x, point.y = int(round(fixed[0])), int(round(fixed[1]))
+        clamped.append(point)
+
+    return clamped
+
+
 def _build_point_prompt(
     user_prompt: str,
     *,
@@ -733,16 +795,15 @@ def apply_hcaptcha_drag_patch() -> None:
                 )
                 logger.debug(f'[{cid+1}/{crumb_count}]ToolInvokeMessage: {response.log_message}')
 
-                validation_error = _point_answer_validation_error(
+                response.points = _clamp_point_answers(
                     response.points,
                     challenge_bbox=challenge_bbox,
                     clickable_bounds=clickable_bounds,
                 )
-                if validation_error is not None:
-                    logger.warning(
-                        "Rejected unsafe hCaptcha point answer | reason={}", validation_error
+                if not response.points:
+                    raise ValueError(
+                        "Unsafe hCaptcha point answer: model returned no click points"
                     )
-                    raise ValueError(f"Unsafe hCaptcha point answer: {validation_error}")
 
                 self._spatial_point_reasoner.cache_response(
                     path=cache_key.joinpath(f"{cache_key.name}_{cid}_model_answer.json")
