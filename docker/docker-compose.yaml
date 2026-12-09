@@ -2,53 +2,52 @@ name: epic-freebies-helper
 
 services:
   epic-freebies-helper:
-    image: ghcr.io/ronchy2000/epic-freebies-helper:latest
+    # 从本仓库源码构建，确保包含最新的 hCaptcha 修复；不要拉上游旧镜像。
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: epic-freebies-helper:local
     restart: always
     container_name: epic-freebies-helper
-    
+
     environment:
       - TZ=Asia/Shanghai
 
       # ----------------------------------------
-      # 核心账号配置
+      # 账号与密钥：全部从 docker/.env 读取（该文件已被 .gitignore 忽略）
+      # 先执行 cp docker/.env.example docker/.env 再填写
       # ----------------------------------------
-      - EPIC_EMAIL=你的邮箱@example.com
-      - EPIC_PASSWORD=你的密码
-      - GEMINI_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxxxx # 使用 GLM 时可删除这一行
+      - EPIC_EMAIL=${EPIC_EMAIL:?请在 docker/.env 中设置 EPIC_EMAIL}
+      - EPIC_PASSWORD=${EPIC_PASSWORD:?请在 docker/.env 中设置 EPIC_PASSWORD}
+      - GLM_API_KEY=${GLM_API_KEY:?请在 docker/.env 中设置 GLM_API_KEY}
+      - GLM_BASE_URL=${GLM_BASE_URL:-https://open.bigmodel.cn/api/paas/v4}
+      - GLM_MODEL=${GLM_MODEL:-glm-5.3-flash}
+      - GLM_REQUEST_TIMEOUT_SECONDS=${GLM_REQUEST_TIMEOUT_SECONDS:-120}
 
       # ----------------------------------------
-      # LLM 提供方配置
+      # LLM 提供方（GLM）
       # ----------------------------------------
-      - LLM_PROVIDER=gemini
-      - GEMINI_BASE_URL=https://aihubmix.com
-      - GEMINI_MODEL=gemini-2.5-pro
-      # 如果使用 GLM，请改成下面这组
-      # - LLM_PROVIDER=glm
-      # - GLM_API_KEY=your_glm_api_key
-      # - GLM_BASE_URL=https://open.bigmodel.cn/api/paas/v4
-      # - GLM_MODEL=glm-4.6v
+      - LLM_PROVIDER=glm
+      # 四个模型留空，settings 会自动跟随 GLM_MODEL
+      - CHALLENGE_CLASSIFIER_MODEL=${CHALLENGE_CLASSIFIER_MODEL:-}
+      - IMAGE_CLASSIFIER_MODEL=${IMAGE_CLASSIFIER_MODEL:-}
+      - SPATIAL_POINT_REASONER_MODEL=${SPATIAL_POINT_REASONER_MODEL:-}
+      - SPATIAL_PATH_REASONER_MODEL=${SPATIAL_PATH_REASONER_MODEL:-}
+      - CONSTRAINT_RESPONSE_SCHEMA=true
 
       # ----------------------------------------
-      # 运行参数
+      # 运行参数：容器常驻，由内置 APScheduler 定时触发
       # ----------------------------------------
       - ENABLE_APSCHEDULER=true
       - BROWSER_BACKEND=auto
       - HEADLESS=virtual
       - BROWSER_PROXY=${BROWSER_PROXY:-}
-      
       - DISABLE_BEZIER_TRAJECTORY=false
+      # 挑战预算必须大于 GLM 单次请求超时（120s），否则思考模式解题会被中途掐断
       - EXECUTION_TIMEOUT=300
       - RESPONSE_TIMEOUT=30
       - RETRY_ON_FAILURE=false
-      - WAIT_FOR_CHALLENGE_VIEW_TO_RENDER_MS=1500
-      - CONSTRAINT_RESPONSE_SCHEMA=true
-      - CHALLENGE_CLASSIFIER_MODEL=gemini-2.5-flash
-      - IMAGE_CLASSIFIER_MODEL=gemini-2.5-pro
-      - SPATIAL_POINT_REASONER_MODEL=gemini-2.5-pro
-      - SPATIAL_PATH_REASONER_MODEL=gemini-2.5-pro
-      - IMAGE_CLASSIFIER_THINKING_BUDGET=970
-      - SPATIAL_POINT_THINKING_BUDGET=1387
-      - SPATIAL_PATH_THINKING_BUDGET=1652
+      - WAIT_FOR_CHALLENGE_VIEW_TO_RENDER_MS=3000
 
     volumes:
       - "./volumes/:/app/app/volumes/"

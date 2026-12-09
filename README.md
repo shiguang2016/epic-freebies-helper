@@ -391,13 +391,22 @@ All week-free games are already in the library
 ### 1. 克隆仓库
 
 ```bash
-git clone https://github.com/Ronchy2000/epic-freebies-helper.git
+git clone https://github.com/shiguang2016/epic-freebies-helper.git
 cd epic-freebies-helper
 ```
 
+> 请克隆本仓库源码并从源码构建；上游 `ghcr.io/ronchy2000/...` 镜像不包含本仓库的 hCaptcha 修复。
+
 ### 2. 修改配置
 
-主要入口是 [`docker/docker-compose.yaml`](docker/docker-compose.yaml)。
+主要入口是 [`docker/docker-compose.yaml`](docker/docker-compose.yaml)。默认已配置好 GLM，账号与密钥统一从 `docker/.env` 读取，不写进 compose 文件：
+
+```bash
+cp docker/.env.example docker/.env
+vim docker/.env   # 填写 EPIC_EMAIL / EPIC_PASSWORD / GLM_API_KEY
+```
+
+如需切换模型或 LLM 提供方，可修改 compose 的 `environment`，示例：
 
 GLM 示例：
 
@@ -432,8 +441,12 @@ environment:
 ### 3. 启动
 
 ```bash
+cd docker
 docker compose up -d --build
+docker compose logs -f
 ```
+
+首次构建会安装依赖并下载 Camoufox 浏览器（数百 MB），耗时较长。容器常驻运行，内置调度器在**每天 12:00** 及**周四 23:30 至周五 03:30 每小时**（北京时间）自动领取；启动时也会立即执行一次。运行日志与截图保存在 `docker/volumes/`。
 
 ---
 
