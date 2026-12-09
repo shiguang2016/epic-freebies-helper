@@ -43,6 +43,10 @@ class EpicManualActionRequiredError(RuntimeError):
     pass
 
 
+class EpicSecurityInterstitialError(RuntimeError):
+    """Epic/Cloudflare 安全验证页（One more step）无法自动通过，需立即终止本轮登录。"""
+
+
 class EpicAuthorization:
 
     def __init__(self, page: Page):
@@ -329,12 +333,11 @@ class EpicAuthorization:
                     await self.page.goto(point_url, wait_until="domcontentloaded")
                     continue
 
-                logger.warning(
-                    "Pre-login security page still active after recovery attempts | url='{}'",
-                    self.page.url,
+                # Cloudflare 「One more step」需要真人交互，持续重试只会继续加重
+                # IP 风控评分。立即抛出让外层终止本轮登录，而不是空转 45 秒。
+                raise EpicSecurityInterstitialError(
+                    f"Epic security interstitial cannot be cleared automatically | url='{self.page.url}'"
                 )
-                await self.page.wait_for_timeout(2000)
-                continue
 
             await self.page.wait_for_timeout(500)
 
@@ -877,6 +880,9 @@ class EpicAuthorization:
             if isinstance(err, EpicManualActionRequiredError):
                 logger.error(str(err))
                 raise
+            if isinstance(err, EpicSecurityInterstitialError):
+                logger.error(str(err))
+                raise
             return None
 
     async def invoke(self) -> bool:
@@ -922,6 +928,12 @@ class EpicAuthorization:
             except EpicAuthenticationFatalError:
                 logger.error("Authentication aborted because Epic 2FA is still enabled")
                 return False
+            except EpicSecurityInterstitialError:
+                logger.error(
+                    "Epic security interstitial blocked automated login; aborting remaining "
+                    "attempts to avoid escalating Cloudflare risk control"
+                )
+                return False
 
             if attempt < max_attempts:
                 logger.warning(
@@ -929,6 +941,13 @@ class EpicAuthorization:
                     attempt,
                     max_attempts,
                 )
+                # 递增退避：连续快速重试容易触发 Epic/Cloudflare 风控页
+                backoff_seconds = min(30 * attempt, 120)
+                logger.warning(
+                    "Waiting {}s before authentication retry to avoid risk-control escalation",
+                    backoff_seconds,
+                )
+                await asyncio.sleep(backoff_seconds)
                 with suppress(Exception):
                     await self.page.context.clear_cookies()
                 await self._replace_page()

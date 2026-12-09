@@ -94,6 +94,9 @@ jobs:
           BROWSER_PROXY: ${{ secrets.BROWSER_PROXY }}
           HEADLESS: virtual
           DISABLE_BEZIER_TRAJECTORY: false
+          # 挑战执行预算必须大于 GLM 单次请求超时（120s），否则思考模式解题会被中途掐断。
+          EXECUTION_TIMEOUT: 300
+          RESPONSE_TIMEOUT: 30
           # 在 Actions 中我们依靠 GitHub 的 cron 触发，所以关闭内部调度器
           ENABLE_APSCHEDULER: false
           # 移动端限免（默认关闭）。开启方式：仓库 Settings -> Secrets and
